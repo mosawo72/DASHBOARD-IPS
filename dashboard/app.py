@@ -16,9 +16,30 @@ try:
 except ImportError:
     LABELS = {0: "Benign", 1: "DoS/DDoS", 2: "Brute Force-Web", 3: "SQL Injection"}
 
+try:
+    import psutil
+    psutil.cpu_percent(interval=None)
+except ImportError:
+    psutil = None
+
 CLASS_NAMES = [LABELS[i] for i in sorted(LABELS)]
 ATTACK_LABELS = [label for class_id, label in sorted(LABELS.items()) if class_id != 0]
 UI_PATH = Path(__file__).with_name("dashboard_ui.html")
+STATIC_DIR = Path(__file__).with_name("static")
+STATIC_MIME = {
+    "style.css": "text/css; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+}
+
+
+def get_cpu_usage_percent():
+    """Return current system-wide CPU utilization percentage, or None if unavailable."""
+    if psutil is None:
+        return None
+    try:
+        return round(float(psutil.cpu_percent(interval=None)), 1)
+    except Exception:
+        return None
 
 
 class DashboardDataService:
@@ -94,7 +115,9 @@ class DashboardDataService:
                 "database_path": str(self.database_path),
                 "total_detections": 0,
                 "attack_count": 0,
+                "anomaly_score_pct": None,
                 "avg_inference_latency_ms": None,
+                "cpu_usage_percent": get_cpu_usage_percent(),
                 "class_counts": counts,
                 "runs": [],
                 "timeline": [],
@@ -142,6 +165,22 @@ class DashboardDataService:
                 params,
             ).fetchone()
 
+            prob_rows = conn.execute(
+                f"""
+                SELECT e.probabilities_json
+                FROM events e
+                JOIN runs r ON r.run_id = e.run_id
+                WHERE {where_sql} AND e.probabilities_json IS NOT NULL
+                """,
+                params,
+            ).fetchall()
+            anomaly_scores = []
+            for prow in prob_rows:
+                probs = json.loads(prow["probabilities_json"])
+                benign_p = float(probs.get("Benign", 1.0))
+                anomaly_scores.append(max(0.0, min(1.0, 1.0 - benign_p)) * 100.0)
+            anomaly_score_pct = round(sum(anomaly_scores) / len(anomaly_scores), 2) if anomaly_scores else None
+
             timeline = [
                 dict(r)
                 for r in conn.execute(
@@ -169,7 +208,9 @@ class DashboardDataService:
                 "database_path": str(self.database_path),
                 "total_detections": total_detections,
                 "attack_count": attack_count,
+                "anomaly_score_pct": anomaly_score_pct,
                 "avg_inference_latency_ms": avg_lat,
+                "cpu_usage_percent": get_cpu_usage_percent(),
                 "class_counts": counts,
                 "runs": runs,
                 "timeline": timeline,
@@ -219,6 +260,86 @@ class DashboardDataService:
         finally:
             conn.close()
 
+    def analytics(self, source_mode=None, run_id=None):
+        """Return attack-focused aggregations: top source IPs and per-class stats."""
+        conn = self._connect()
+        if conn is None:
+            return {
+                "database_exists": False,
+                "top_attack_ips": [],
+                "top_all_ips": [],
+                "class_breakdown": [],
+            }
+        try:
+            where_sql, params = self._build_filters(source_mode=source_mode, run_id=run_id)
+            atk_placeholders = ",".join("?" for _ in ATTACK_LABELS)
+            top_attack_ips = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT e.source_ip,
+                           COUNT(*) AS total_flows,
+                           AVG(e.confidence) AS avg_confidence,
+                           MAX(e.timestamp) AS last_seen,
+                           GROUP_CONCAT(DISTINCT e.predicted_label) AS labels
+                    FROM events e
+                    JOIN runs r ON r.run_id = e.run_id
+                    WHERE {where_sql} AND e.predicted_label IN ({atk_placeholders})
+                    GROUP BY e.source_ip
+                    ORDER BY total_flows DESC, last_seen DESC
+                    LIMIT 10
+                    """,
+                    (*params, *ATTACK_LABELS),
+                )
+            ]
+
+            top_all_ips = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT e.source_ip,
+                           COUNT(*) AS total_flows,
+                           SUM(CASE WHEN e.predicted_class != 0 THEN 1 ELSE 0 END) AS attack_flows,
+                           MAX(e.timestamp) AS last_seen
+                    FROM events e
+                    JOIN runs r ON r.run_id = e.run_id
+                    WHERE {where_sql}
+                    GROUP BY e.source_ip
+                    ORDER BY total_flows DESC
+                    LIMIT 10
+                    """,
+                    params,
+                )
+            ]
+
+            class_breakdown = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT e.predicted_label AS label,
+                           COUNT(*) AS flows,
+                           AVG(e.confidence) AS avg_confidence,
+                           AVG(e.packets) AS avg_packets,
+                           AVG(e.flow_duration_us) AS avg_duration_us
+                    FROM events e
+                    JOIN runs r ON r.run_id = e.run_id
+                    WHERE {where_sql}
+                    GROUP BY e.predicted_label
+                    ORDER BY flows DESC
+                    """,
+                    params,
+                )
+            ]
+
+            return {
+                "database_exists": True,
+                "top_attack_ips": top_attack_ips,
+                "top_all_ips": top_all_ips,
+                "class_breakdown": class_breakdown,
+            }
+        finally:
+            conn.close()
+
 
 def make_handler(service: DashboardDataService):
     """Create an HTTP request handler bound to a DashboardDataService instance."""
@@ -227,23 +348,19 @@ def make_handler(service: DashboardDataService):
         def log_message(self, format, *args):
             return
 
-        def _send_json(self, payload, status=HTTPStatus.OK):
-            body = json.dumps(payload).encode("utf-8")
+        def _send_bytes(self, body, content_type, status=HTTPStatus.OK):
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_json(self, payload, status=HTTPStatus.OK):
+            self._send_bytes(json.dumps(payload).encode("utf-8"), "application/json; charset=utf-8", status=status)
+
         def _send_html(self, html_text, status=HTTPStatus.OK):
-            body = html_text.encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_bytes(html_text.encode("utf-8"), "text/html; charset=utf-8", status=status)
 
         def do_GET(self):
             parsed = urlparse(self.path)
@@ -257,6 +374,16 @@ def make_handler(service: DashboardDataService):
                 self._send_html(UI_PATH.read_text(encoding="utf-8"))
                 return
 
+            if parsed.path.startswith("/static/"):
+                filename = parsed.path[len("/static/"):]
+                mime = STATIC_MIME.get(filename)
+                target = STATIC_DIR / filename if mime else None
+                if not mime or target is None or not target.exists():
+                    self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_bytes(target.read_bytes(), mime)
+                return
+
             if parsed.path == "/api/health":
                 self._send_json(service.health())
                 return
@@ -264,6 +391,15 @@ def make_handler(service: DashboardDataService):
             if parsed.path == "/api/overview":
                 self._send_json(
                     service.overview(
+                        source_mode=first("source_mode"),
+                        run_id=first("run_id"),
+                    )
+                )
+                return
+
+            if parsed.path == "/api/analytics":
+                self._send_json(
+                    service.analytics(
                         source_mode=first("source_mode"),
                         run_id=first("run_id"),
                     )
